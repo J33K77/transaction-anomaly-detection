@@ -17,3 +17,10 @@ kaggle.json
 *.tmp
 *.log
 exports/
+
+/tests/
+/PROJECT_SPEC.md
+/README.md
+/findings.md
+/progress.md
+/task_plan.md
