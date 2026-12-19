@@ -323,6 +323,21 @@ def strategy_charts(result, current, history):
         "Операции",
     )
     fig = go.Figure()
-    for metric in ["Precision", "Recall", "F1-score"]:
-        fig.add_bar(name=metric, x=current.Стратегия, y=current[metric])
-    yield style(fig, "Качество стратегий", "Стратегия", "Значение")
+    metrics = ["Precision", "Recall", "F1-score"]
+    for metric, color in zip(metrics, [TEAL, BLUE, "#A05216"]):
+        fig.add_bar(
+            name=metric, x=current.Стратегия, y=current[metric], marker_color=color,
+            text=[f"{value:.1%}".replace(".", ",") if value else "" for value in current[metric]],
+            textposition="outside", cliponaxis=False,
+        )
+    zero = current[metrics].eq(0).all(axis=1)
+    for strategy in current.loc[zero, "Стратегия"]:
+        fig.add_annotation(x=strategy, y=0, text="0%", showarrow=False, yshift=14)
+    if zero.all() and len(current):
+        fig.add_annotation(
+            x=0.5, y=0.6, xref="paper", yref="paper", showarrow=False,
+            text="Ни одна стратегия не выявила мошенничество.<br>Все три метрики равны нулю.",
+            font={"size": 15, "color": "#18334B"},
+        )
+    style(fig, "Качество стратегий", "Стратегия", "Значение")
+    yield fig.update_yaxes(range=[0, 1], tickformat=".0%")
