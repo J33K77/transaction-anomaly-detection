@@ -128,3 +128,68 @@ def excel_bytes(
     buf = BytesIO()
     book.save(buf)
     return buf.getvalue()
+
+
+def experiment_book(parts, scores, table):
+    """Десять листов одного запуска, включая все исследованные лимиты."""
+    from experiment import FIXED, RANDOM, TEST, VALID, alerts
+
+    params = []
+    for name, sets in scores.items():
+        for sample in [RANDOM, TEST]:
+            detector = sets[sample].detector
+            params.append(
+                {
+                    "Алгоритм": name,
+                    "Тест": sample,
+                    "Обучено на": len(detector.seen),
+                    **detector.params,
+                    "novelty": getattr(detector.estimator, "novelty", None),
+                }
+            )
+    val = table[table.Выборка == VALID]
+    test = table[table.Выборка == TEST]
+    info = pd.DataFrame(
+        {
+            "Методика": [
+                "data/creditcard.csv · уникальные операции",
+                "80/20 случайно и 60/20/20 по времени",
+                "Порог выбран только по валидации",
+                "Отклонение = проверки минус лимит на выборку",
+                "Top-K разрешает равенство по номеру строки",
+                "Операции позднего теста повторяются для разных стратегий и лимитов",
+            ]
+        }
+    )
+    sheets = {
+        "Описание эксперимента": info,
+        "Состав выборок": parts,
+        "Параметры моделей": pd.DataFrame(params),
+        "Оптимальные пороги": val[val.Стратегия == FIXED],
+        "Результаты валидации": val,
+        "Результаты тестирования": test,
+        "Сравнение стратегий": test[
+            [
+                "Алгоритм",
+                "Лимит",
+                "Стратегия",
+                "TP",
+                "FP",
+                "FN",
+                "Проверки",
+                "Отклонение",
+                "Precision",
+                "Recall",
+                "F1-score",
+            ]
+        ],
+        "Сравнение экспериментов": table[table.Выборка != VALID],
+        "Анализ лимитов": table,
+        "Подозрительные операции": alerts(scores, table),
+    }
+    book = Workbook(write_only=True)
+    for title, frame in sheets.items():
+        add_sheet(book, title, frame)
+    buf = BytesIO()
+    book.save(buf)
+    return buf.getvalue()

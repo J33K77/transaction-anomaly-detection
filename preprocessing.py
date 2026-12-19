@@ -36,7 +36,7 @@ def validate(frame: pd.DataFrame) -> None:
         raise ValueError(". ".join(errors))
 
 
-def split(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def unique_labeled(frame: pd.DataFrame) -> pd.DataFrame:
     """Исключаем повторы до разбиения, сохраняя индексы первых записей."""
     validate(frame)
     if "Class" not in frame:
@@ -44,6 +44,11 @@ def split(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     unique = frame.drop_duplicates(FEATURES)
     if len(unique) != len(frame.drop_duplicates()):
         raise ValueError("Одинаковые признаки имеют противоречивые метки Class.")
+    return unique
+
+
+def split(frame: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    unique = unique_labeled(frame)
     if len(unique) < 10 or unique.Class.value_counts().min() < 2:
         raise ValueError(
             "Нужно от 10 уникальных строк и от двух примеров каждого представленного класса."
@@ -61,3 +66,16 @@ def fingerprints(frame: pd.DataFrame) -> np.ndarray:
     values = frame[FEATURES].to_numpy(dtype=float).round(10)
     values[values == 0] = 0.0
     return pd.util.hash_pandas_object(pd.DataFrame(values), index=False).to_numpy()
+
+
+def chronological(frame: pd.DataFrame) -> tuple[pd.DataFrame, ...]:
+    """Ближайшие к 60% и 80% границы между разными секундами."""
+    ordered = unique_labeled(frame).sort_values("Time", kind="stable")
+    cuts = np.flatnonzero(np.diff(ordered.Time.to_numpy()) != 0) + 1
+    possible = cuts[:-1][cuts[:-1] >= 2]
+    if not len(possible):
+        raise ValueError("Нужны три периода с разным Time и минимум две строки обучения.")
+    a = possible[np.argmin(abs(possible - len(ordered) * 0.6))]
+    later = cuts[cuts > a]
+    b = later[np.argmin(abs(later - len(ordered) * 0.8))]
+    return ordered.iloc[:a], ordered.iloc[a:b], ordered.iloc[b:]

@@ -6,18 +6,36 @@ from time import perf_counter
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+import pandas as pd
 import streamlit as st
 from openpyxl.utils.exceptions import IllegalCharacterError, InvalidFileException
 
+import experiment as exp
 import visualization as charts
 from data_loader import LIMIT, load_table, sheets
 from evaluation import comparison
-from export import FLAG, ROW, SCORE, csv_bytes, excel_bytes, select, transactions
+from export import (
+    FLAG,
+    ROW,
+    SCORE,
+    csv_bytes,
+    excel_bytes,
+    experiment_book,
+    select,
+    transactions,
+)
 from models import DEFAULTS, FOREST, LOF, analyze, predict
 from preprocessing import FEATURES, validate
 
 LOCAL = Path("data/creditcard.csv")
-PAGES = ["Главная", "Анализ данных", "Обнаружение аномалий", "Сравнение моделей", "О системе"]
+PAGES = [
+    "Главная",
+    "Анализ данных",
+    "Обнаружение аномалий",
+    "Сравнение моделей",
+    "О системе",
+    "Исследовательский эксперимент",
+]
 st.set_page_config(page_title="Контроль транзакций", layout="wide")
 state = st.session_state
 
@@ -28,6 +46,8 @@ def clear_results():
 
 
 def reset():
+    state.pop("study", None)
+    state.pop("extra_key", None)
     clear_results()
     state.pop("trained", None)
     state.pop("origin", None)
@@ -164,6 +184,146 @@ def plot(fig):
     st.plotly_chart(fig, theme=None, config={"displaylogo": False, "locale": "ru"})
 
 
+CUSTOM = "Пользовательский диапазон"
+
+
+def set_amount_bounds(bounds):
+    state.amt_slider = bounds
+    state.amt_low, state.amt_high = bounds
+
+
+def reset_amount():
+    state.amt_preset = "Все суммы"
+    set_amount_bounds(state.amount_ranges[state.amt_preset])
+    state.amt_mode = charts.AMOUNT_MODES[0]
+    state.amt_scale = "Логарифмическая"
+    state.amt_bins = 60
+    state.amt_lines = []
+
+
+def sync_amount(source):
+    if source == "preset":
+        if state.amt_preset != CUSTOM:
+            set_amount_bounds(state.amount_ranges[state.amt_preset])
+        return
+    state.amt_preset = CUSTOM
+    if source == "slider":
+        set_amount_bounds(tuple(round(v, 2) for v in state.amt_slider))
+    else:
+        low, high = state.amt_slider
+        if state.amt_low is not None:
+            low = round(state.amt_low, 2)
+        if state.amt_high is not None:
+            high = round(state.amt_high, 2)
+        if low > high:
+            low = high = low if source == "low" else high
+        set_amount_bounds((low, high))
+
+
+def amount_panel(frame):
+    """Фильтры относятся только к распределению сумм."""
+    if state.get("amount_token") != state.token:
+        state.amount_token = state.token
+        state.amount_ranges = charts.amount_presets(frame.Amount)
+        reset_amount()
+    low, high = state.amount_ranges["Все суммы"]
+    st.subheader("Суммы операций")
+    labeled = "Class" in frame
+    controls = st.columns(3 if labeled else 2)
+    controls[0].selectbox(
+        "Тип шкалы",
+        ["Логарифмическая", "Линейная"],
+        key="amt_scale",
+        help="Логарифмическая шкала по вертикали помогает увидеть редкие суммы. "
+        "Равные шаги означают одинаковое увеличение в разах. Подсказки показывают реальные количества.",
+    )
+    controls[1].selectbox(
+        "Быстрый выбор",
+        [*state.amount_ranges, CUSTOM],
+        key="amt_preset",
+        on_change=sync_amount,
+        args=("preset",),
+        disabled=low == high,
+    )
+    if labeled:
+        controls[2].selectbox("Отображаемые транзакции", charts.AMOUNT_MODES, key="amt_mode")
+    left, middle, right = st.columns([3, 1, 1])
+    if low < high:
+        left.slider(
+            "Диапазон сумм",
+            low,
+            high,
+            step=0.01,
+            format="%.2f",
+            key="amt_slider",
+            on_change=sync_amount,
+            args=("slider",),
+        )
+    else:
+        left.info(f"У всех операций одна сумма — {charts.money(low)}.")
+    for col, label, side in [
+        (middle, "Минимальная сумма", "low"),
+        (right, "Максимальная сумма", "high"),
+    ]:
+        col.number_input(
+            label,
+            low,
+            high,
+            value=None,
+            step=0.01,
+            format="%.2f",
+            key="amt_" + side,
+            on_change=sync_amount,
+            args=(side,),
+            disabled=low == high,
+        )
+    with st.expander("Настройки графика"):
+        st.slider("Количество интервалов", 10, 150, key="amt_bins")
+        st.multiselect("Статистические линии", list(charts.LINES), key="amt_lines")
+    st.button("Сбросить фильтры", on_click=reset_amount)
+    bounds = state.amt_low, state.amt_high
+    rows, stats = charts.amount_selection(frame, bounds, state.amt_mode)
+    if rows.empty:
+        st.info("Нет операций для выбранного диапазона и класса. Измените фильтры.")
+        return
+    if labeled and not stats["Мошеннические"] and state.amt_mode == charts.AMOUNT_MODES[3]:
+        st.info("В этом диапазоне нет мошеннических транзакций.")
+    items = [
+        ("Операций", f"{len(rows):,}".replace(",", " ")),
+        ("Доля от всех", f"{stats['Доля, %']:.3f}%"),
+    ]
+    if labeled:
+        items.extend(
+            [
+                ("Мошеннических", f"{stats['Мошеннические']:,}".replace(",", " ")),
+                ("Доля в отборе", f"{stats['Мошенничество, %']:.3f}%"),
+            ]
+        )
+    for col, (label, value) in zip(st.columns(len(items)), items):
+        col.metric(label, value)
+    st.caption(
+        "  ·  ".join(
+            f"{key} — {charts.money(stats[key])}"
+            for key in ["Среднее значение", "Медиана", "Максимум"]
+        )
+    )
+    plot(
+        charts.amount_histogram(
+            rows,
+            stats,
+            bounds,
+            state.amt_bins,
+            state.amt_scale == "Логарифмическая",
+            state.amt_mode,
+            state.amt_lines,
+        )
+    )
+    st.caption(
+        "Выделите область для увеличения. Двойной щелчок вернёт исходный масштаб. "
+        "Скобка ) исключает правую границу интервала, ] включает её."
+    )
+
+
 def overview(frame):
     cards(
         [
@@ -182,13 +342,8 @@ def overview(frame):
                 ("Доля мошенничества", f"{100 * count / len(frame):.3f}%"),
             ]
         )
-        left, right = st.columns(2)
-        with left:
-            plot(charts.classes(frame))
-        with right:
-            plot(charts.distribution(frame.Amount, "Сумма"))
-    else:
-        plot(charts.distribution(frame.Amount, "Сумма"))
+        plot(charts.classes(frame))
+    amount_panel(frame)
     st.subheader("Описательная статистика")
     if "statistics" not in state:
         state.statistics = frame.describe().T.rename(
@@ -301,14 +456,124 @@ def compare(name, sheet):
     download(name, sheet, model)
 
 
+def research():
+    st.write(
+        "Сколько случаев можно найти при ограниченной очереди ручной проверки? "
+        "Сравниваем случайный тест 80/20 с поздними операциями из data/creditcard.csv."
+    )
+    st.caption(
+        "Первые 60% служат для обучения, следующие 20% для выбора порога, последние 20% для оценки. "
+        "Операции одной секунды остаются вместе. Лимит действует на всю выборку."
+    )
+    if not exp.SOURCE.exists():
+        st.error("Для исследования нужен data/creditcard.csv с Time и Class.")
+        return
+    left, right = st.columns(2)
+    choice = left.selectbox("Модели исследования", ["Обе модели", FOREST, LOF])
+    names = tuple(DEFAULTS) if choice == "Обе модели" else (choice,)
+    k = right.selectbox("Лимит проверок", [*exp.LIMITS, "Свой лимит"], index=2)
+    if isinstance(k, str):
+        k = st.number_input("Количество проверок", 1, 1000000, 100)
+    info = exp.SOURCE.stat()
+    key = (info.st_mtime_ns, info.st_size, names)
+    if state.get("study_key") != key:
+        state.pop("study", None)
+    if st.button("Запустить эксперимент", type="primary"):
+        try:
+            with st.spinner("Сравниваем модели на двух независимых разбиениях…"):
+                if "study" not in state:
+                    parts, scores = exp.run(exp.original(), names)
+                    state.pop("extra_key", None)
+                    state.study = (parts, scores, exp.evaluate(scores))
+                    state.study_key = key
+        except (ValueError, OSError, MemoryError) as exc:
+            st.error(f"Проверьте исходную таблицу и объём памяти. {exc}")
+            return
+    if "study" not in state:
+        return
+    parts, scores, table = state.study
+    if k not in exp.LIMITS:
+        if state.get("extra_key") != (key, k):
+            state.extra = exp.evaluate(scores, [k])
+            state.extra_key = (key, k)
+        table = pd.concat([table, state.extra], ignore_index=True)
+    st.caption(
+        "Оценки сохранены в сеансе. Смена лимита не требует переобучения. "
+        "Порог фиксируется по валидации. Top-K выбирает первые K по рейтингу."
+    )
+    st.dataframe(parts, hide_index=True)
+    for col, fig in zip(st.columns(2), charts.periods(parts)):
+        with col:
+            plot(fig)
+    subset = table[table.Лимит == k]
+    late = subset[subset.Выборка == exp.TEST]
+    st.subheader("Стратегии на поздних операциях")
+    st.caption(
+        "Отклонение от лимита со знаком плюс означает превышение, со знаком минус — свободные проверки."
+    )
+    st.dataframe(late, hide_index=True)
+    model = st.selectbox("Модель для графиков", names)
+    current = late[late.Алгоритм == model]
+    base, fixed, top = [row for _, row in current.iterrows()]
+    cards(
+        [
+            ("Лимит", k),
+            ("Порог по валидации", f"{fixed.Порог:.6f}"),
+            ("Проверки по порогу", int(fixed.Проверки)),
+            ("Найдено по порогу", int(fixed.TP)),
+        ]
+    )
+    st.write(
+        f"По сравнению со стандартным порогом изменение числа находок составляет {fixed.TP - base.TP:+d}, "
+        f"ложных тревог {fixed.FP - base.FP:+d}. Отклонение от лимита {fixed.Отклонение:+d}. "
+        f"Top-K выявил {top.TP} случаев за {top.Проверки} проверок."
+    )
+    st.caption(
+        "Графики разных лимитов предназначены для отчёта. Результаты теста не используются для настройки."
+    )
+    history = table[(table.Алгоритм == model) & (table.Выборка == exp.TEST)]
+    for i, fig in enumerate(charts.strategy_charts(scores[model][exp.TEST], current, history)):
+        if i % 2 == 1:
+            columns = st.columns(2)
+        with st.container() if not i else columns[(i - 1) % 2]:
+            plot(fig)
+    strategy = st.selectbox("Стратегия для матрицы", current.Стратегия.tolist())
+    plot(charts.matrix(current[current.Стратегия == strategy].iloc[0]))
+    st.subheader("Сравнение экспериментов")
+    st.dataframe(subset[subset.Выборка != exp.VALID], hide_index=True)
+    old = subset[(subset.Выборка == exp.RANDOM) & (subset.Алгоритм == model)].iloc[0]
+    st.write(
+        f"При стандартном пороге полнота на случайном тесте {old.Recall:.1%}, "
+        f"на позднем {base.Recall:.1%}. Изменились и обучение, и состав теста. "
+        "Эффект порога оценивайте внутри позднего теста."
+    )
+    with st.expander("Результаты валидации"):
+        st.dataframe(subset[subset.Выборка == exp.VALID], hide_index=True)
+    st.download_button(
+        "Скачать CSV по всем лимитам", csv_bytes(table), "experiment_results.csv", on_click="ignore"
+    )
+    if st.button("Подготовить Excel по всем лимитам"):
+        with st.spinner("Создаём книгу…"):
+            data = experiment_book(parts, scores, table)
+        st.download_button("Скачать Excel", data, "experiment_results.xlsx", on_click="ignore")
+
+
 def main():
     state.pop("report", None)
     with st.sidebar:
         st.subheader("Контроль транзакций")
         page = st.radio("Раздел", PAGES, key="page")
+        # Сохраняем значения скрытых виджетов между разделами Streamlit.
+        if page != PAGES[1]:
+            for key in list(state):
+                if key.startswith("amt_"):
+                    state[key] = state[key]
         st.divider()
         st.button("Сбросить анализ", on_click=reset, width="stretch")
     st.title("Обнаружение аномалий в транзакциях" if page == PAGES[0] else page)
+    if page == PAGES[5]:
+        research()
+        return
     if page == PAGES[0]:
         st.write(
             "Выберите таблицу. В боковой панели укажите алгоритм и запустите анализ. "
