@@ -2,6 +2,7 @@
 
 from io import BytesIO
 
+import numpy as np
 import pandas as pd
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
@@ -11,6 +12,7 @@ from openpyxl.utils import get_column_letter
 
 from evaluation import comparison
 from models import Result
+from preprocessing import originals
 
 FLAG = "Прогноз"
 SCORE = "Оценка аномальности"
@@ -19,7 +21,29 @@ ALGO = "Алгоритм"
 
 
 def transactions(result: Result) -> pd.DataFrame:
-    table = result.rows.copy(deep=False)
+    table = originals(result.rows).copy(deep=False)
+    reserved = {ALGO, SCORE, FLAG, ROW, "Стратегия", "Параметры", "Лимит", "Результат", "Статус"}
+    for col in reserved.intersection(table):
+        alias = "Исходный " + col
+        while alias in table:
+            alias = "_" + alias
+        table = table.rename(columns={col: alias})
+    table["Стратегия"] = "Top-K" if result.limit else "Стандартный"
+    table["Параметры"] = str(result.detector.params)
+    table["Лимит"] = result.limit if result.limit else np.nan
+    if "Class" in result.rows:
+        actual = result.rows.Class
+        table["Результат"] = np.select(
+            [
+                (actual == 1) & (result.prediction == 1),
+                (actual == 0) & (result.prediction == 0),
+                actual == 0,
+                actual == 1,
+            ],
+            ["TP", "TN", "FP", "FN"],
+            default="",
+        )
+
     for name, value in {
         ALGO: result.detector.name,
         SCORE: result.score,
@@ -39,6 +63,8 @@ def select(
 
 
 def safe(value):
+    if pd.isna(value):
+        return None
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
@@ -48,6 +74,7 @@ def csv_bytes(table: pd.DataFrame) -> bytes:
     clean = table.copy(deep=False)
     for col in clean.select_dtypes(include=["object", "string"]):
         clean[col] = clean[col].map(safe)
+    clean.columns = [safe(c) for c in clean]
     return clean.to_csv(index=False, sep=";", encoding="utf-8-sig").encode("utf-8-sig")
 
 
@@ -64,7 +91,7 @@ def add_sheet(book: Workbook, name: str, table: pd.DataFrame) -> None:
             dimension.number_format = "#,##0.00"
         elif table[col].dtype.kind == "f":
             dimension.number_format = "0.000000"
-        cell = WriteOnlyCell(sheet, value=col)
+        cell = WriteOnlyCell(sheet, value=safe(col))
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="145D62")
         headers.append(cell)
@@ -89,9 +116,9 @@ def excel_bytes(
 ) -> bytes:
     """Сводка всегда относится ко всему запуску. Прогноз в книге для одной модели."""
     result = results[selected]
-    if len(result.rows) > 1048575 or len(result.rows.columns) + 4 > 16384:
-        raise ValueError("Превышен размер листа Excel. Выберите CSV.")
     table = transactions(result)
+    if len(result.rows) > 1048575 or len(table.columns) > 16384:
+        raise ValueError("Превышен размер листа Excel. Выберите CSV.")
     stats = comparison(results)
     book = Workbook(write_only=True)
     add_sheet(book, "Все транзакции", table)
@@ -117,7 +144,9 @@ def excel_bytes(
                 "Проверено": len(run.rows),
                 "Обучение": len(run.detector.seen),
                 "Тест": None if run.new else len(run.rows),
-                "Выборка": "Новые данные" if run.new else "Тестовая",
+                "Выборка": "Новые данные"
+                if run.new
+                else ("Практическая" if run.practical else "Тестовая"),
                 "Дата и время": run.date,
                 "Обучение, с": run.detector.fit_seconds,
                 "Прогноз, с": run.seconds,
@@ -152,12 +181,13 @@ def experiment_book(parts, scores, table):
     info = pd.DataFrame(
         {
             "Методика": [
-                "data/creditcard.csv · уникальные операции",
-                "80/20 случайно и 60/20/20 по времени",
+                "Уникальные операции выбранной таблицы",
+                "80/20 случайно и 60/20/20 "
+                + ("по времени" if "Начало, с" in parts else "случайно"),
                 "Порог выбран только по валидации",
                 "Отклонение = проверки минус лимит на выборку",
                 "Top-K разрешает равенство по номеру строки",
-                "Операции позднего теста повторяются для разных стратегий и лимитов",
+                "Операции контрольного теста повторяются для разных стратегий и лимитов",
             ]
         }
     )

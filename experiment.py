@@ -10,12 +10,12 @@ import pandas as pd
 from data_loader import load_table
 from evaluation import comparison
 from models import DEFAULTS, analyze, predict, train
-from preprocessing import chronological
+from preprocessing import chronological, configured, split
 
 SOURCE = Path("data/creditcard.csv")
 LIMITS = (25, 50, 100, 200, 500)
 BASE, FIXED, TOP = "Стандартный", "По валидации", "Top-K"
-RANDOM, VALID, TEST = "Случайный тест", "Валидация", "Поздний тест"
+RANDOM, VALID, TEST = "Случайный тест", "Валидация", "Контрольный тест"
 
 
 def rank(score, index):
@@ -47,10 +47,23 @@ def optimize(score, labels, k):
 
 def run(frame, names=tuple(DEFAULTS)):
     """Независимые модели двух экспериментов. Оценки можно повторно использовать."""
-    training, validation, test = chronological(frame)
+    frame = configured(frame)
+    timed = "Time" in frame
+    if timed:
+        training, validation, test = chronological(frame)
+    else:
+        from sklearn.model_selection import train_test_split
+
+        pool, test = split(frame)
+        training, validation = train_test_split(
+            pool, test_size=0.25, random_state=42, stratify=pool.Class
+        )
     parts = []
     for label, rows in zip(["Обучение", VALID, TEST], [training, validation, test]):
         fraud = int(rows.Class.sum())
+        axis = rows.Time if timed else None
+        if timed and axis.dtype.kind == "M":
+            axis = (axis - pd.Timestamp("1970-01-01")).dt.total_seconds()
         parts.append(
             {
                 "Выборка": label,
@@ -58,8 +71,7 @@ def run(frame, names=tuple(DEFAULTS)):
                 "Норма": len(rows) - fraud,
                 "Мошенничество": fraud,
                 "Мошенничество, %": 100 * fraud / len(rows),
-                "Начало, с": rows.Time.min(),
-                "Конец, с": rows.Time.max(),
+                **({"Начало, с": axis.min(), "Конец, с": axis.max()} if timed else {}),
             }
         )
     parts = pd.DataFrame(parts)

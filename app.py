@@ -24,8 +24,17 @@ from export import (
     select,
     transactions,
 )
-from models import DEFAULTS, FOREST, LOF, analyze, predict
-from preprocessing import FEATURES, validate
+from models import DEFAULTS, FOREST, LOF, analyze, practical
+from preprocessing import (
+    DATE,
+    FEATURE,
+    MONEY,
+    ROLES,
+    TARGET,
+    configure,
+    originals,
+    profile,
+)
 
 LOCAL = Path("data/creditcard.csv")
 PAGES = [
@@ -96,25 +105,71 @@ def read_source():
         with st.spinner("Читаем и проверяем таблицу…"):
             raw = LOCAL.read_bytes() if source == "Локальный набор" else upload.getvalue()
             frame = load_table(name, raw, sheet or 0, sep, encoding)
-            validate(frame)
-            state.duplicates = int(frame.duplicated(FEATURES).sum())
+            state.profile = profile(frame)
+            state.duplicates = int(frame.duplicated().sum())
+            state.pop("prepared", None)
+            state.uploaded = source == "Загрузить файл"
             state.frame = frame
             state.token = token
             state.pop("statistics", None)
     return name, sheet or "", state.frame
 
 
-def settings(labeled: bool):
-    options = list(DEFAULTS) if labeled else list(state.get("trained", {}))
-    if not options:
-        st.info("Для файла без Class сначала обучите модель на размеченных данных в этом сеансе.")
-        return {}, True
+def schema(raw):
+    info = st.data_editor(
+        state.profile,
+        hide_index=True,
+        key=f"roles_{state.token}",
+        disabled=["Столбец", "Тип", "Пропуски", "Уникальные"],
+        column_config={
+            "Роль": st.column_config.SelectboxColumn(options=list(ROLES), required=True)
+        },
+    )
+    roles = dict(zip(info.Столбец, info.Роль))
+    choices = [c for c, r in roles.items() if r in (FEATURE, DATE, MONEY)]
+    selected = st.multiselect("Признаки обучения", choices, default=choices)
+    cycles = st.checkbox("Циклические признаки часа и дня недели, выходной", True)
+    mapping = None
+    for c, role in roles.items():
+        if role != TARGET:
+            continue
+        values = raw[c].dropna().unique().tolist()
+        if len(values) != 2:
+            st.warning(
+                "Для разметки нужны два значения. В практическом режиме можно исключить столбец."
+            )
+            mapping = {}
+            continue
+        positive = next(
+            (
+                v
+                for v in values
+                if str(v).lower() in {"1", "1.0", "true", "fraud", "да", "мошенничество"}
+            ),
+            values[1],
+        )
+        fraud = st.selectbox(f"Мошенничество · {c}", values, index=values.index(positive))
+        mapping = {v: int(v == fraud) for v in values}
+        st.caption(f"Норма · {next(v for v in values if v != fraud)}")
+    key = (state.token, roles, selected, mapping, cycles)
+    if state.get("schema_key") != key or "prepared" not in state:
+        clear_results()
+        state.pop("prepared", None)
+        state.pop("statistics", None)
+        state.pop("amount_token", None)
+        state.prepared = configure(raw, roles, selected, mapping, cycles)
+        state.schema_key = key
+    return state.prepared
+
+
+def settings(practice):
+    options = list(DEFAULTS)
     if len(options) == 2:
         options = ["Обе модели", *options]
     choice = st.selectbox("Алгоритм", options)
     names = [FOREST, LOF] if choice == "Обе модели" else [choice]
-    reuse = not labeled
-    if labeled and all(name in state.get("trained", {}) for name in names):
+    reuse = False
+    if practice and all(name in state.get("trained", {}) for name in names):
         reuse = st.checkbox(
             "Проверить как новые данные", help="Применить модели этого сеанса ко всем строкам."
         )
@@ -328,12 +383,12 @@ def overview(frame):
     cards(
         [
             ("Транзакции", len(frame)),
-            ("Признаки", len(FEATURES)),
+            ("Признаки", len(frame.attrs["features"])),
             ("Пропуски", int(frame.isna().sum().sum())),
             ("Повторы", state.duplicates),
         ]
     )
-    if "Class" in frame:
+    if "Class" in frame and frame.Class.notna().all():
         count = int(frame.Class.sum())
         cards(
             [
@@ -343,17 +398,24 @@ def overview(frame):
             ]
         )
         plot(charts.classes(frame))
-    amount_panel(frame)
+    if "Amount" in frame and frame.Amount.notna().any():
+        amount_panel(
+            frame.drop(columns="Class") if "Class" in frame and frame.Class.isna().any() else frame
+        )
     st.subheader("Описательная статистика")
     if "statistics" not in state:
-        state.statistics = frame.describe().T.rename(
-            columns={
-                "count": "Количество",
-                "mean": "Среднее",
-                "std": "Станд. отклонение",
-                "min": "Минимум",
-                "max": "Максимум",
-            }
+        state.statistics = (
+            originals(frame)
+            .describe()
+            .T.rename(
+                columns={
+                    "count": "Количество",
+                    "mean": "Среднее",
+                    "std": "Станд. отклонение",
+                    "min": "Минимум",
+                    "max": "Максимум",
+                }
+            )
         )
     st.dataframe(state.statistics)
 
@@ -400,7 +462,12 @@ def detection(name, sheet):
         "Чем выше оценка, тем подозрительнее операция. Это не вероятность. "
         "Сравнивайте оценки только внутри одной модели."
     )
-    chart = st.radio("График", ["Оценки", "Время и сумма", "Проекция PCA"], horizontal=True)
+    options = ["Оценки"]
+    if {"Time", "Amount"} <= set(result.rows):
+        options.append("Время и сумма")
+    if result.detector.estimator.n_features_in_ >= 2:
+        options.append("Проекция PCA")
+    chart = st.radio("График", options, horizontal=True)
     if chart == "Оценки":
         plot(charts.distribution(result.score, "Оценка аномальности"))
     elif chart == "Проекция PCA" and len(result.rows) < 2:
@@ -410,15 +477,20 @@ def detection(name, sheet):
         plot(charts.scatter(result, chart == "Проекция PCA"))
     left, middle, right = st.columns(3)
     group = left.selectbox("Показать", ["Аномальные", "Нормальные", "Все"])
-    order = middle.selectbox("Сортировка", [SCORE, "Amount", "Time", ROW])
+    data = transactions(result)
+    order = middle.selectbox("Сортировка", [SCORE, *data.columns.drop(SCORE)])
     direction = right.selectbox("Порядок", ["По убыванию", "По возрастанию"])
     flag = {"Аномальные": 1, "Нормальные": 0}.get(group)
-    table = select(transactions(result), flag, order, direction == "По возрастанию")
+    table = select(data, flag, order, direction == "По возрастанию")
     page = st.number_input("Страница", 1, max(1, (len(table) + 99) // 100), 1)
     st.caption(f"Строк в отборе — {len(table)} • до 100 на странице • 1 означает аномалию")
     visible = table.iloc[(page - 1) * 100 : page * 100].copy()
     visible.insert(1, "Статус", visible[FLAG].map({1: "🔴 Аномалия", 0: "Норма"}))
     st.dataframe(visible, hide_index=True)
+    if len(visible):
+        with st.expander("Карточка операции"):
+            number = st.selectbox("Строка файла", visible[ROW].tolist())
+            st.dataframe(visible.loc[visible[ROW] == number].T.astype(str))
     download(name, sheet, model, table)
 
 
@@ -448,7 +520,7 @@ def compare(name, sheet):
                 "Для сокращения ложных тревог важна точность, для уменьшения пропусков — полнота."
             )
     else:
-        st.info("Без Class доступны только объёмы, число срабатываний и время.")
+        st.info("В этом режиме доступны только объёмы, число срабатываний и время.")
     for col, key in zip(st.columns(2), ["Обучение, с", "Прогноз, с"]):
         with col:
             plot(charts.bars(table, key))
@@ -459,13 +531,16 @@ def compare(name, sheet):
 def research():
     st.write(
         "Сколько случаев можно найти при ограниченной очереди ручной проверки? "
-        "Сравниваем случайный тест 80/20 с поздними операциями из data/creditcard.csv."
+        "Сравниваем случайный тест 80/20 с отдельным тестом 60/20/20. По умолчанию используется data/creditcard.csv."
     )
     st.caption(
         "Первые 60% служат для обучения, следующие 20% для выбора порога, последние 20% для оценки. "
         "Операции одной секунды остаются вместе. Лимит действует на всю выборку."
     )
-    if not exp.SOURCE.exists():
+    current_file = "prepared" in state and st.checkbox(
+        "Использовать таблицу и роли с главной страницы", value=state.get("uploaded", False)
+    )
+    if not current_file and not exp.SOURCE.exists():
         st.error("Для исследования нужен data/creditcard.csv с Time и Class.")
         return
     left, right = st.columns(2)
@@ -474,15 +549,21 @@ def research():
     k = right.selectbox("Лимит проверок", [*exp.LIMITS, "Свой лимит"], index=2)
     if isinstance(k, str):
         k = st.number_input("Количество проверок", 1, 1000000, 100)
-    info = exp.SOURCE.stat()
-    key = (info.st_mtime_ns, info.st_size, names)
+    if current_file:
+        key = (state.schema_key, names)
+        st.caption("При отсутствии времени используется случайное разбиение 60/20/20.")
+    else:
+        info = exp.SOURCE.stat()
+        key = (info.st_mtime_ns, info.st_size, names)
     if state.get("study_key") != key:
         state.pop("study", None)
     if st.button("Запустить эксперимент", type="primary"):
         try:
             with st.spinner("Сравниваем модели на двух независимых разбиениях…"):
                 if "study" not in state:
-                    parts, scores = exp.run(exp.original(), names)
+                    parts, scores = exp.run(
+                        state.prepared if current_file else exp.original(), names
+                    )
                     state.pop("extra_key", None)
                     state.study = (parts, scores, exp.evaluate(scores))
                     state.study_key = key
@@ -501,13 +582,26 @@ def research():
         "Оценки сохранены в сеансе. Смена лимита не требует переобучения. "
         "Порог фиксируется по валидации. Top-K выбирает первые K по рейтингу."
     )
+    total = len(state.prepared) if current_file else None
+    if total is not None:
+        st.caption(f"Исключено повторов по выбранным признакам · {total - parts.Строк.sum()}")
+    if "Начало, с" not in parts:
+        st.info("Случайное стратифицированное разбиение 60/20/20.")
+    for algorithm, samples in scores.items():
+        for sample in (exp.RANDOM, exp.TEST):
+            dropped = samples[sample].detector.scaler.dropped
+            if dropped:
+                st.warning(
+                    f"{algorithm} · {sample} · исключены пустые или постоянные признаки · "
+                    + ", ".join(dropped)
+                )
     st.dataframe(parts, hide_index=True)
     for col, fig in zip(st.columns(2), charts.periods(parts)):
         with col:
             plot(fig)
     subset = table[table.Лимит == k]
     late = subset[subset.Выборка == exp.TEST]
-    st.subheader("Стратегии на поздних операциях")
+    st.subheader("Стратегии на контрольной выборке")
     st.caption(
         "Отклонение от лимита со знаком плюс означает превышение, со знаком минус — свободные проверки."
     )
@@ -544,7 +638,7 @@ def research():
     old = subset[(subset.Выборка == exp.RANDOM) & (subset.Алгоритм == model)].iloc[0]
     st.write(
         f"При стандартном пороге полнота на случайном тесте {old.Recall:.1%}, "
-        f"на позднем {base.Recall:.1%}. Изменились и обучение, и состав теста. "
+        f"на контрольном {base.Recall:.1%}. Изменились и обучение, и состав теста. "
         "Эффект порога оценивайте внутри позднего теста."
     )
     with st.expander("Результаты валидации"):
@@ -593,13 +687,17 @@ def main():
 которая может быть высокой даже при пропуске всех редких случаев.
 
 **Файлы** до 200 МБ. CSV в UTF-8 или Windows-1251 с запятой или точкой с запятой,
-XLSX с выбором листа. Числовые Time, V1–V28 и Amount обязательны, Class (0 или 1)
-нужен для обучения и оценки. Для новых данных нужны те же преобразования V1–V28.
+XLSX с выбором листа. Назначьте роли столбцов и выберите признаки. Для исследования укажите фактический класс.
+Для повторного применения нужны те же признаки и единицы измерения.
 Модели хранятся до сброса или завершения сеанса. Большие книги требуют много памяти.
 """)
     with st.expander("Источник данных", expanded=page == PAGES[0]):
         try:
-            name, sheet, frame = read_source()
+            name, sheet, raw = read_source()
+            frame = schema(raw)
+            if len(frame) < 2 and "trained" not in state:
+                st.error("Для обучения нужны минимум две строки.")
+                return
         except (
             ValueError,
             OSError,
@@ -624,29 +722,40 @@ XLSX с выбором листа. Числовые Time, V1–V28 и Amount о�
                     name,
                     sheet,
                     f"{len(frame):,} строк",
-                    f"{len(frame.columns)} столбцов",
+                    f"{len(raw.columns)} столбцов",
                     "Есть разметка" if "Class" in frame else "Без разметки",
                 ],
             )
         )
     )
     with st.sidebar:
-        params, reuse = settings("Class" in frame)
-        if state.get("configuration") != (params, reuse):
+        modes = ["Практический", "Исследовательский"]
+        mode = st.radio("Режим", modes, index=int("Class" in frame))
+        practice = mode == modes[0]
+        limit = None
+        if practice and st.radio("Стратегия", [exp.BASE, exp.TOP]) == exp.TOP:
+            limit = st.number_input("Количество проверок", 1, len(frame), min(100, len(frame)))
+        if not practice:
+            st.caption(
+                "Случайный тест 80/20. Для подбора порога откройте «Исследовательский эксперимент»."
+            )
+        params, reuse = settings(practice)
+        if state.get("configuration") != (params, reuse, mode, limit):
             clear_results()
-            state.configuration = (params, reuse)
+            state.configuration = (params, reuse, mode, limit)
         run = st.button("Запустить анализ", type="primary", disabled=not params, width="stretch")
     if run:
         clear_results()
         start = perf_counter()
         with st.spinner(
-            "Проверяем новые данные…" if reuse else "Обучаем модели и проверяем тестовую выборку…"
+            "Проверяем новые данные…" if reuse else "Обучаем модели и оцениваем операции…"
         ):
             try:
-                if reuse:
-                    results = {key: predict(state.trained[key], frame) for key in params}
+                if practice:
+                    results = practical(frame, params, state.trained if reuse else None, limit)
                 else:
                     results = analyze(frame, params)
+                if not reuse:
                     state.trained = {k: v.detector for k, v in results.items()}
                     state.origin = " • ".join(filter(None, [name, sheet]))
                 state.summary = comparison(results)
@@ -658,14 +767,25 @@ XLSX с выбором листа. Числовые Time, V1–V28 и Amount о�
     if page == PAGES[4]:
         return
     if "results" in state:
-        label = "Новые данные" if reuse else "Тестовая выборка после исключения повторов"
+        for model, result in state.results.items():
+            if result.detector.scaler.dropped:
+                st.warning(
+                    model
+                    + " · исключены пустые или постоянные признаки · "
+                    + ", ".join(result.detector.scaler.dropped)
+                )
+        label = (
+            "Все операции"
+            if practice
+            else f"Тестовая выборка · исключено повторов {frame.duplicated(list(frame.attrs['features'])).sum()}"
+        )
         st.success(f"{label} • проверено {len(next(iter(state.results.values())).rows):,} операций")
     if page in PAGES[:2]:
         if page == PAGES[0]:
             cards(
                 [
                     ("Транзакции", len(frame)),
-                    ("Признаки", len(FEATURES)),
+                    ("Признаки", len(frame.attrs["features"])),
                     ("Повторы", state.duplicates),
                 ]
             )
@@ -677,7 +797,7 @@ XLSX с выбором листа. Числовые Time, V1–V28 и Amount о�
         else:
             overview(frame)
         st.subheader("Первые строки")
-        st.dataframe(frame.head(10), hide_index=True)
+        st.dataframe(raw.head(10), hide_index=True)
     elif "results" not in state:
         st.info("Запустите анализ в боковой панели.")
     elif page == PAGES[2]:

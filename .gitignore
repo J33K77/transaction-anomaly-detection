@@ -18,9 +18,9 @@ kaggle.json
 *.log
 exports/
 
-/tests/
+/tests/*
+!/tests/test_universal.py
 /PROJECT_SPEC.md
-/README.md
 /findings.md
 /progress.md
 /task_plan.md

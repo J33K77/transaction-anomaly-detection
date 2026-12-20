@@ -9,7 +9,11 @@ MAIN = ["Precision", "Recall", "F1-score", "Average Precision"]
 
 
 def quality(result: Result) -> dict:
-    if "Class" not in result.rows:
+    if (
+        getattr(result, "practical", False)
+        or "Class" not in result.rows
+        or result.rows.Class.isna().any()
+    ):
         return {}
     y, pred = result.rows.Class, result.prediction
     tn, fp, fn, tp = metrics.confusion_matrix(y, pred, labels=[0, 1]).ravel()

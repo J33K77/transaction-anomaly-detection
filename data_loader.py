@@ -56,10 +56,22 @@ def load_table(
             raise ValueError("Двоичные данные в CSV. Проверьте кодировку.")
         header = content[: content.find("\n") if "\n" in content else len(content)]
         sep = sep or (";" if ";" in header else ",")
-        check_header(next(csv.reader([header], delimiter=sep, strict=True), []))
+        columns = next(csv.reader([header], delimiter=sep, strict=True), [])
+        check_header(columns)
         del content
         # Парсер получает исходные байты, без создания большой копии в StringIO.
-        frame = pd.read_csv(BytesIO(data), sep=sep, encoding=encoding, skip_blank_lines=False)
+        from preprocessing import ID, suggest
+
+        identifiers = {name: "string" for name in columns if suggest(pd.Series(name=name)) == ID}
+        frame = pd.read_csv(
+            BytesIO(data),
+            sep=sep,
+            encoding=encoding,
+            skip_blank_lines=False,
+            dtype=identifiers,
+            keep_default_na=False,
+            na_values=[""],
+        )
         if not isinstance(frame.index, pd.RangeIndex):
             raise ValueError("Количество полей CSV не совпадает с заголовком.")
     elif suffix == ".xlsx":
@@ -76,7 +88,14 @@ def load_table(
                         last = cell.row
         finally:
             book.close()
-        frame = pd.read_excel(BytesIO(data), engine="openpyxl", sheet_name=sheet)
+        frame = pd.read_excel(
+            BytesIO(data),
+            engine="openpyxl",
+            sheet_name=sheet,
+            keep_default_na=False,
+            na_values=[""],
+            dtype=object,
+        ).infer_objects()
         if last > len(frame) + 1 or (last > 1 and frame.isna().any().any()):
             raise ValueError(
                 "Есть пропуски или формулы без результата. "

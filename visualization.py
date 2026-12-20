@@ -11,7 +11,6 @@ from sklearn.metrics import precision_recall_curve, roc_curve
 
 from evaluation import MAIN
 from models import Result
-from preprocessing import FEATURES
 
 TEAL, RED, BLUE = "#087F77", "#D64942", "#425BB8"
 AMOUNT_MODES = ["Все транзакции", "Только нормальные", "Только мошеннические", "Сравнение классов"]
@@ -167,7 +166,7 @@ def scatter(result: Result, pca: bool) -> go.Figure:
     indices = np.random.default_rng(42).choice(len(result.rows), size, replace=False)
     sample = result.rows.iloc[indices]
     if pca:
-        scaled = result.detector.scaler.transform(sample[FEATURES])
+        scaled = result.detector.scaler.transform(sample)
         x, y = PCA(2, svd_solver="full").fit_transform(scaled).T
         labels = ("Проекция PCA", "Компонента 1", "Компонента 2")
     else:
@@ -235,18 +234,19 @@ def bars(table: pd.DataFrame, column: str | None = None) -> go.Figure:
 
 def periods(parts):
     labels = parts["Выборка"]
-    fig = go.Figure(
-        go.Bar(
-            y=labels,
-            orientation="h",
-            base=parts["Начало, с"],
-            x=parts["Конец, с"] - parts["Начало, с"] + 1,
-            marker_color=[TEAL, BLUE, RED],
-            text=parts["Строк"],
-            hovertemplate="%{y} · %{text} операций<extra></extra>",
+    if "Начало, с" in parts:
+        fig = go.Figure(
+            go.Bar(
+                y=labels,
+                orientation="h",
+                base=parts["Начало, с"],
+                x=parts["Конец, с"] - parts["Начало, с"] + 1,
+                marker_color=[TEAL, BLUE, RED],
+                text=parts["Строк"],
+                hovertemplate="%{y} · %{text} операций<extra></extra>",
+            )
         )
-    )
-    yield style(fig, "Периоды наблюдения", "Время, с", "Выборка")
+        yield style(fig, "Периоды наблюдения", "Время, с", "Выборка")
     groups = [("Норма", TEAL), ("Мошенничество", RED)]
     fig = make_subplots(
         rows=1,
@@ -286,7 +286,7 @@ def periods(parts):
 def strategy_charts(result, current, history):
     from experiment import BASE, FIXED
 
-    fig = distribution(result.score, "Оценка на позднем тесте")
+    fig = distribution(result.score, "Оценка на контрольном тесте")
     for label, color in [(BASE, BLUE), (FIXED, RED)]:
         cut = current.loc[current.Стратегия == label, "Порог"].iloc[0]
         fig.add_scatter(
